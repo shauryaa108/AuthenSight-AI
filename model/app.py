@@ -2,6 +2,8 @@
 
 import torch
 import io
+import os
+import tempfile
 
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from transformers import AutoImageProcessor, AutoModelForImageClassification
@@ -9,6 +11,10 @@ from PIL import Image
 from fastapi.middleware.cors import CORSMiddleware
 
 MODEL_ID = "dima806/deepfake_vs_real_image_detection"
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024   # 10 MB
+MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB
+READ_CHUNK_BYTES = 1024 * 1024       # 1 MB
 
 model = None
 processor = None
@@ -44,19 +50,37 @@ def detect_deepfake_pil(image: Image.Image):
 
     return { "label":label, "confidence":round(confidence*100, 2)}
 
+async def read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an upload in chunks, rejecting empty files and files over max_bytes."""
+    data = bytearray()
+    while True:
+        chunk = await upload.read(READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large. Maximum allowed size is {max_bytes // (1024 * 1024)} MB",
+            )
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    return bytes(data)
+
 @app.post("/predict")
 async def predict(queryObject: UploadFile = File(...)):
-    load_model()
     if queryObject.content_type not in ["image/jpeg", "image/png", "image/jpg"]:
         raise HTTPException(status_code=400, detail="Invalid image format")
 
+    image_bytes = await read_upload_limited(queryObject, MAX_IMAGE_BYTES)
+
     try:
-        image_bytes = await queryObject.read()
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
 
     except Exception:
         raise HTTPException(status_code = 400, detail="Failed to read the image.")
 
+    load_model()
     result = detect_deepfake_pil(image)
     return result
 
@@ -106,24 +130,24 @@ def predict_video(frames):
 
 @app.post("/predict-video")
 async def predict_video_api(queryObject: UploadFile = File(...)):
-    load_model()
-
-    filename = queryObject.filename.lower()
+    filename = (queryObject.filename or "").lower()
     if not filename.endswith((".mp4", ".mov", ".avi", ".mkv")):
         raise HTTPException(status_code=400, detail="Invalid video format")
 
-    video_bytes = await queryObject.read()
+    video_bytes = await read_upload_limited(queryObject, MAX_VIDEO_BYTES)
 
-    import tempfile, os
-
-    suffix = os.path.splitext(queryObject.filename)[1]
+    suffix = os.path.splitext(filename)[1]
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_video:
         temp_video.write(video_bytes)
         video_path = temp_video.name
 
-    frames = extract_frames(video_path)
-
-    os.remove(video_path)  # 🔥 cleanup
+    try:
+        frames = extract_frames(video_path)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Failed to read the video.")
+    finally:
+        # always remove the temp file, even if frame extraction fails
+        os.remove(video_path)
 
     if not frames:
         raise HTTPException(
@@ -131,4 +155,5 @@ async def predict_video_api(queryObject: UploadFile = File(...)):
             detail="Could not extract frames (unsupported codec or corrupted video)"
         )
 
+    load_model()
     return predict_video(frames)
